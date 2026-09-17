@@ -230,22 +230,36 @@ actor Downloader {
 
     func ytDlpPath() -> String? {
         let bundled = Paths.ytDlpInBin
-        if FileManager.default.isExecutableFile(atPath: bundled.path) {
+        if isExecutableRunnable(atPath: bundled.path) {
             return bundled.path
         }
-        return whichPath("yt-dlp")
+        return knownInstallPaths(for: "yt-dlp").first { isExecutableRunnable(atPath: $0) }
     }
 
     func ffmpegPath() -> String? {
         let bundled = Paths.ffmpegInBin
-        if FileManager.default.isExecutableFile(atPath: bundled.path) {
+        if isExecutableRunnable(atPath: bundled.path) {
             return bundled.path
         }
-        return whichPath("ffmpeg")
+        return knownInstallPaths(for: "ffmpeg").first { isExecutableRunnable(atPath: $0) }
     }
 
     var hasYtDlp: Bool { ytDlpPath() != nil }
     var hasFfmpeg: Bool { ffmpegPath() != nil }
+
+    /// A GUI app bundle launched from Finder/LaunchServices doesn't inherit the
+    /// user's shell PATH, so `which` alone can miss a Homebrew install. Check
+    /// both default Homebrew prefixes explicitly, then fall back to `which`.
+    private func knownInstallPaths(for command: String) -> [String] {
+        var candidates = [
+            "/opt/homebrew/bin/\(command)",
+            "/usr/local/bin/\(command)",
+        ]
+        if let fromPath = whichPath(command) {
+            candidates.append(fromPath)
+        }
+        return candidates
+    }
 
     private func whichPath(_ command: String) -> String? {
         let process = Process()
@@ -262,6 +276,33 @@ actor Downloader {
         return (out?.isEmpty == false) ? out : nil
     }
 
+    /// Checking the executable bit isn't enough: a bundled binary can be present,
+    /// +x, and still be the wrong CPU architecture for this Mac (e.g. an Intel
+    /// binary on Apple Silicon without Rosetta), which fails at spawn time rather
+    /// than at file-existence time. Actually attempt to launch it to be sure.
+    private func isExecutableRunnable(atPath path: String) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["-version"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return false
+        }
+        process.waitUntilExit()
+        return true
+    }
+
+    private func isAppleSilicon() -> Bool {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("hw.optional.arm64", &value, &size, nil, 0) == 0 else { return false }
+        return value == 1
+    }
+
     // MARK: - Install dependencies
 
     func installYtDlp() async throws {
@@ -275,6 +316,16 @@ actor Downloader {
     }
 
     func installFfmpeg() async throws {
+        // evermeet.cx only publishes Intel (x86_64) builds. On Apple Silicon that
+        // binary can only run via Rosetta, and if Rosetta isn't installed it fails
+        // at launch with a CPU-type mismatch (which yt-dlp reports as "ffmpeg not
+        // found"). Point Apple Silicon users at Homebrew's native arm64 build
+        // instead of silently installing a binary that won't run.
+        if isAppleSilicon() {
+            throw DownloaderError.processError(
+                "Recast can't auto-download ffmpeg for Apple Silicon Macs. Install Homebrew (https://brew.sh), then run \"brew install ffmpeg\" in Terminal and restart Recast."
+            )
+        }
         let url = URL(string: "https://evermeet.cx/ffmpeg/get/zip")!
         let (zipURL, _) = try await URLSession.shared.download(from: url)
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -297,6 +348,10 @@ actor Downloader {
         try fm.moveItem(at: extracted, to: dest)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
         try? fm.removeItem(at: tmpDir)
+        guard isExecutableRunnable(atPath: dest.path) else {
+            try? fm.removeItem(at: dest)
+            throw DownloaderError.processError("Downloaded ffmpeg binary won't run on this Mac.")
+        }
     }
 
     // MARK: - Channel operations
